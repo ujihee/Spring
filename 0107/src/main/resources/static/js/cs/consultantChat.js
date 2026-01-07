@@ -1,0 +1,582 @@
+document.addEventListener('DOMContentLoaded', function () {
+
+    // ===== 필수 DOM =====
+    const agentConsole = document.getElementById('chatAgentConsole');
+    if (!agentConsole) return; // 상담원 화면이 아닐 때 방어
+
+    const waitingList = document.getElementById('waitingList');      // 대기중 세션 목록
+    const chattingList = document.getElementById('chattingList');    // 진행중 세션 목록
+    const chatMessages = document.getElementById('agentChatMessages');
+    const chatInput = document.getElementById('agentChatInput');
+    const currentSessionLabel = document.getElementById('currentSessionLabel');
+    const btnAssignNext = document.getElementById('btnAssignNext');
+
+    // 상담원 ID (템플릿에서 data-consultant-id로 내려줌)
+    const consultantId = parseInt(agentConsole.dataset.consultantId || '0', 10);
+    if (!consultantId) {
+        console.warn('consultantId가 설정되어 있지 않습니다. data-consultant-id를 확인하세요.');
+    }
+
+    // =========================
+    // ✅ contextPath 정규화 (중요)
+    // - 항상 "/로 시작" + "마지막 /로 끝" 보장
+    // - 예) "/busanbank" -> "/busanbank/"
+    // - 예) "/busanbank/" -> "/busanbank/"
+    // - 예) "/" -> "/"
+    // =========================
+    let contextPath = window.CTX_PATH || '/';
+    if (!contextPath.startsWith('/')) contextPath = '/' + contextPath;
+    if (!contextPath.endsWith('/')) contextPath = contextPath + '/';
+
+    // ===== WebSocket 공통 설정 =====
+    const wsScheme = (location.protocol === 'https:') ? 'wss' : 'ws';
+    const wsUrl = `${wsScheme}://${location.host}${contextPath}ws/chat`;
+
+    const senderType = 'AGENT'; // 상담원
+    let ws = null;
+    let currentSessionId = null;
+    let activeSessionLi = null; // 좌측 목록에서 선택된 li
+
+    // =========================
+    // ✅ 공통 fetch 헬퍼
+    // - 404 같은 HTML 응답을 JSON으로 파싱하려다 터지는 문제 방지
+    // =========================
+    async function fetchJson(url, options = {}) {
+        const res = await fetch(url, options);
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+
+        if (!res.ok) {
+            // 에러일 때는 HTML이든 뭐든 텍스트로 읽어서 원인 노출
+            const text = await res.text().catch(() => '');
+            throw new Error(`HTTP ${res.status} ${res.statusText} :: ${url}\n${text.slice(0, 200)}`);
+        }
+
+        // 정상인데도 JSON이 아니면(예: 서버가 뷰 페이지 반환) 즉시 원인 노출
+        if (!contentType.includes('application/json')) {
+            const text = await res.text().catch(() => '');
+            throw new Error(`JSON 아님(content-type=${contentType}) :: ${url}\n${text.slice(0, 200)}`);
+        }
+
+        return res.json();
+    }
+
+    // =========================
+    // 말풍선 생성
+    // type: 'me' | 'user' | 'system'
+    // =========================
+    function appendMessage(text, type) {
+        if (!text || !chatMessages) return;
+
+        const row = document.createElement('div');
+        row.classList.add('chat-row');
+
+        if (type === 'me') row.classList.add('me');
+        else if (type === 'system') row.classList.add('system');
+        else row.classList.add('user');
+
+        const bubble = document.createElement('div');
+        bubble.className = 'chat-bubble';
+        bubble.innerHTML = escapeHtml(text).replace(/\n/g, '<br>');
+        row.appendChild(bubble);
+
+        chatMessages.appendChild(row);
+
+        requestAnimationFrame(() => {
+            chatMessages.scrollTop = chatMessages.scrollHeight;
+        });
+    }
+
+    function escapeHtml(str) {
+        if (!str) return '';
+        return str
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#039;');
+    }
+
+    // =========================
+    // WebSocket 연결/해제
+    // =========================
+    function connectWebSocket() {
+        if (!currentSessionId) {
+            console.error('currentSessionId가 없습니다. WebSocket 연결 불가');
+            return;
+        }
+        if (!consultantId) {
+            console.error('consultantId가 없습니다. WebSocket 연결 불가');
+            return;
+        }
+
+        // 기존 연결 정리
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.close();
+        }
+
+        ws = new WebSocket(wsUrl);
+
+        ws.addEventListener('open', () => {
+            console.log('📡 CallAgent WS connected:', wsUrl);
+
+            // 상담원 세션 참가 알림
+            const enterMsg = {
+                type: 'ENTER',
+                sessionId: currentSessionId,
+                senderType: senderType,
+                senderId: consultantId
+            };
+            ws.send(JSON.stringify(enterMsg));
+        });
+
+        ws.addEventListener('message', (event) => {
+            const data = event.data;
+            let msgObj;
+
+            try {
+                msgObj = JSON.parse(data);
+            } catch (e) {
+                appendMessage(data, 'user');
+                return;
+            }
+
+            // 다른 세션 메시지는 무시
+            if (msgObj.sessionId && currentSessionId && msgObj.sessionId !== currentSessionId) return;
+
+            if (msgObj.type === 'TYPING') return;
+
+            if (msgObj.type === 'CHAT') {
+
+                // 내가 보낸 메시지가 브로드캐스트로 다시 온 경우 무시
+                if (msgObj.senderType === 'AGENT' && msgObj.senderId === consultantId) {
+                    return;
+                }
+
+                if (msgObj.senderType === 'USER') {
+                    appendMessage(msgObj.message || '', 'user');
+                    return;
+                }
+
+                appendMessage(msgObj.message || '', 'system');
+
+            } else if (msgObj.type === 'END') {
+                appendMessage('상담이 종료되었습니다.', 'system');
+                if (chatInput) chatInput.disabled = true;
+                if (ws) ws.close();
+
+            } else if (msgObj.type === 'SYSTEM') {
+                appendMessage(msgObj.message || '', 'system');
+            }
+        });
+
+        ws.addEventListener('close', () => {
+            console.log('Agent WebSocket closed');
+        });
+
+        ws.addEventListener('error', (e) => {
+            console.error('Agent WebSocket error', e);
+        });
+    }
+
+    // =========================
+    // 입력 중 출력 (TYPING 전송)
+    // =========================
+    let typing = false;
+    let typingStopTimer = null;
+
+    function sendTyping(isTyping) {
+        if (!currentSessionId) return;
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+        ws.send(JSON.stringify({
+            type: 'TYPING',
+            sessionId: currentSessionId,
+            senderType: 'AGENT',
+            senderId: consultantId,
+            isTyping: !!isTyping
+        }));
+    }
+
+    // =========================
+    // 입력창 이벤트 (1개만 유지)
+    // =========================
+    if (chatInput) {
+        chatInput.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+
+                // 전송 직전 typing 종료 확정
+                if (typing) {
+                    typing = false;
+                    sendTyping(false);
+                }
+                clearTimeout(typingStopTimer);
+                typingStopTimer = null;
+
+                sendMessage(chatInput.value);
+
+                chatInput.value = '';
+                chatInput.style.height = 'auto';
+            }
+        });
+
+        chatInput.addEventListener('input', function () {
+            this.style.height = 'auto';
+            this.style.height = this.scrollHeight + 'px';
+
+            if (!typing) {
+                typing = true;
+                sendTyping(true);
+            }
+
+            clearTimeout(typingStopTimer);
+            typingStopTimer = setTimeout(() => {
+                typing = false;
+                sendTyping(false);
+            }, 1200);
+        });
+    }
+
+    // =========================
+    // 메시지 전송
+    // =========================
+    function sendMessage(text) {
+        const trimmed = text.trim();
+        if (!trimmed) return;
+
+        if (!currentSessionId) {
+            alert('선택된 세션이 없습니다.');
+            return;
+        }
+
+        // 내 말풍선
+        appendMessage(trimmed, 'me');
+
+        // 서버로 전송
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            const msg = {
+                type: 'CHAT',
+                sessionId: currentSessionId,
+                senderType: senderType,
+                senderId: consultantId,
+                message: trimmed
+            };
+
+            // typing 종료
+            sendTyping(false);
+            typing = false;
+            clearTimeout(typingStopTimer);
+            typingStopTimer = null;
+
+            ws.send(JSON.stringify(msg));
+        } else {
+            console.warn('WebSocket이 열려있지 않아 서버로 전송하지 못했습니다.');
+        }
+    }
+
+    // =========================
+    // 자동 배정 버튼
+    // =========================
+    if (btnAssignNext) {
+        btnAssignNext.addEventListener('click', async function () {
+            btnAssignNext.disabled = true;
+
+            try {
+                const data = await fetchJson(`${contextPath}cs/chat/consultant/assignNext`, {
+                    method: 'POST',
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                });
+
+                if (data === 'NO_WAITING') {
+                    alert('대기 중인 상담이 없습니다.');
+                    return;
+                }
+
+                const sessionId = parseInt(data.sessionId || '0', 10);
+                if (!sessionId) {
+                    console.warn('assignNext 응답에 sessionId가 없습니다.', data);
+                    return;
+                }
+
+                // 1) 세션 상태 다시 가져오기
+                await fetchSessionStatus();
+
+                // 2) 진행중 목록에서 해당 세션 선택
+                if (chattingList) {
+                    const li = chattingList.querySelector(`li[data-session-id="${sessionId}"]`);
+                    if (li) selectSession(sessionId, li);
+                    else console.warn('chattingList에서 sessionId에 해당하는 li를 찾지 못했습니다.', sessionId);
+                }
+
+            } catch (err) {
+                console.error('자동 배정 중 오류', err);
+                alert('자동 배정 중 오류가 발생했습니다.\n' + (err.message || err));
+            } finally {
+                btnAssignNext.disabled = false;
+            }
+        });
+    }
+
+    // =========================
+    // 세션 선택 / 배정 관련
+    // =========================
+    function updateCurrentSessionLabel() {
+        if (!currentSessionLabel) return;
+        currentSessionLabel.textContent = currentSessionId ? ('세션 #' + currentSessionId) : '없음';
+    }
+
+    function highlightSessionLi(li) {
+        if (!li) return;
+        if (activeSessionLi) activeSessionLi.classList.remove('is-active');
+        li.classList.add('is-active');
+        activeSessionLi = li;
+    }
+
+    function selectSession(sessionId, li) {
+        // 이전 세션 typing 종료
+        if (typing) {
+            typing = false;
+            sendTyping(false);
+        }
+        clearTimeout(typingStopTimer);
+        typingStopTimer = null;
+
+        if (!sessionId) return;
+
+        currentSessionId = sessionId;
+        updateCurrentSessionLabel();
+        highlightSessionLi(li);
+
+        // 기존 메시지 초기화
+        if (chatMessages) chatMessages.innerHTML = '';
+        if (chatInput) chatInput.disabled = false;
+
+        // 과거 메시지 먼저 로딩
+        const url = `${contextPath}cs/chat/consultant/messages?sessionId=${sessionId}`;
+
+        fetchJson(url, { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+            .then(list => {
+                list.forEach(m => {
+                    const type = (m.senderType === 'AGENT') ? 'me' : 'user';
+                    appendMessage(m.messageText, type);
+                });
+
+                appendMessage(`세션 #${sessionId} 상담을 시작합니다.`, 'system');
+
+                markMessagesRead(sessionId);
+                connectWebSocket();
+            })
+            .catch(err => {
+                console.error(err);
+                appendMessage('이전 대화 내용을 불러오지 못했습니다.', 'system');
+                connectWebSocket();
+            });
+    }
+
+    // 대기목록에서 배정 버튼 클릭
+    if (waitingList) {
+        waitingList.addEventListener('click', function (e) {
+            const btn = e.target.closest('.assign-btn');
+            if (!btn) return;
+
+            const li = btn.closest('li');
+            if (!li) return;
+
+            const sessionId = parseInt(li.dataset.sessionId || '0', 10);
+            if (!sessionId) return;
+
+            const url = `${contextPath}cs/chat/consultant/assign?sessionId=${sessionId}`;
+            console.log('[assign] url =', url);
+
+            fetchJson(url, {
+                method: 'POST',
+                headers: { 'X-Requested-With': 'XMLHttpRequest' }
+            })
+                .then(() => {
+                    // UI 상에서 대기목록 -> 진행목록으로 이동
+                    if (chattingList) {
+                        const cloned = li.cloneNode(true);
+                        const clonedBtn = cloned.querySelector('.assign-btn');
+                        if (clonedBtn) clonedBtn.remove();
+                        chattingList.appendChild(cloned);
+                    }
+                    li.remove();
+
+                    const lastLi = chattingList
+                        ? chattingList.querySelector(`li[data-session-id="${sessionId}"]`)
+                        : null;
+
+                    selectSession(sessionId, lastLi);
+                })
+                .catch(err => {
+                    console.error(err);
+                    alert('세션 배정 중 오류가 발생했습니다.\n' + (err.message || err));
+                });
+        });
+    }
+
+    // 진행중 세션 목록 클릭 시 전환
+    if (chattingList) {
+        chattingList.addEventListener('click', function (e) {
+            const li = e.target.closest('li[data-session-id]');
+            if (!li) return;
+
+            const sessionId = parseInt(li.dataset.sessionId || '0', 10);
+            if (!sessionId) return;
+
+            selectSession(sessionId, li);
+        });
+    }
+
+    // 읽음 처리 API
+    function markMessagesRead(sessId) {
+        const url = `${contextPath}cs/chat/consultant/messages/read?sessionId=${sessId}`;
+
+        fetch(url, {
+            method: "POST",
+            headers: { "X-Requested-With": "XMLHttpRequest" }
+        }).catch(err => console.error('읽음 처리 실패', err));
+    }
+
+    // =========================
+    // 세션 리스트 렌더링
+    // =========================
+    function renderSessionLists(data) {
+        if (!data) return;
+
+        const waitingCountEl = document.querySelector('.waiting-count');
+        const chattingCountEl = document.querySelector('.chatting-count');
+
+        // --- 대기 목록 ---
+        if (waitingList && Array.isArray(data.waitingList)) {
+            waitingList.innerHTML = '';
+
+            data.waitingList.forEach(s => {
+                const li = document.createElement('li');
+                li.dataset.sessionId = s.sessionId;
+
+                li.innerHTML = `
+          <div class="agent-session-main">
+            <span class="agent-session-id">세션 #${s.sessionId}</span>
+            <span class="agent-session-meta">
+              ${escapeHtml(s.inquiryType || '')} · ${escapeHtml(s.status || '')}
+            </span>
+          </div>
+        `;
+
+                waitingList.appendChild(li);
+            });
+
+            if (waitingCountEl) waitingCountEl.textContent = data.waitingList.length + '건';
+        }
+
+        // --- 진행 목록 ---
+        if (chattingList && Array.isArray(data.chattingList)) {
+            chattingList.innerHTML = '';
+
+            data.chattingList.forEach(s => {
+                const li = document.createElement('li');
+                li.dataset.sessionId = s.sessionId;
+
+                li.innerHTML = `
+          <div class="agent-session-main">
+            <span class="agent-session-id">세션 #${s.sessionId}</span>
+            <span class="agent-session-meta">
+              ${escapeHtml(s.inquiryType || '')} · ${escapeHtml(s.status || '')}
+            </span>
+          </div>
+          ${s.unreadCount && s.unreadCount > 0
+                    ? `<span class="unread-badge">${s.unreadCount}</span>`
+                    : ''}
+        `;
+
+                if (currentSessionId && Number(currentSessionId) === s.sessionId) {
+                    li.classList.add('is-active');
+                    activeSessionLi = li;
+                }
+
+                chattingList.appendChild(li);
+            });
+
+            if (chattingCountEl) chattingCountEl.textContent = data.chattingList.length + '건';
+        }
+    }
+
+    function fetchSessionStatus() {
+        const url = `${contextPath}cs/chat/consultant/status`;
+
+        return fetchJson(url, {
+            method: 'GET',
+            headers: { 'X-Requested-With': 'XMLHttpRequest' }
+        })
+            .then(data => {
+                renderSessionLists(data);
+                return data;
+            })
+            .catch(err => {
+                console.error('[status] error', err);
+            });
+    }
+
+    // =========================
+    // 상담 종료 버튼
+    // =========================
+    const endBtn = document.querySelector('[data-agent-chat-end]');
+
+    if (endBtn) {
+        endBtn.addEventListener('click', function (e) {
+            e.preventDefault();
+
+            if (!currentSessionId) {
+                alert('종료할 세션이 선택되어 있지 않습니다.');
+                return;
+            }
+
+            // 1) WebSocket으로 END 알림
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                    type: 'END',
+                    sessionId: currentSessionId,
+                    senderType: 'AGENT',
+                    senderId: consultantId
+                }));
+            }
+
+            // 2) 서버에 세션 종료 요청
+            const endUrl = `${contextPath}cs/chat/consultant/end?sessionId=${currentSessionId}`;
+
+            fetchJson(endUrl, {
+                method: 'POST',
+                headers: { 'X-Requested-With': 'XMLHttpRequest' }
+            })
+                .then(data => {
+                    if (data.result === 'OK') {
+                        appendMessage('상담을 종료했습니다.', 'system');
+                        if (chatInput) chatInput.disabled = true;
+
+                        currentSessionId = null;
+                        updateCurrentSessionLabel();
+                        if (activeSessionLi) {
+                            activeSessionLi.classList.remove('is-active');
+                            activeSessionLi = null;
+                        }
+
+                        return fetchSessionStatus();
+                    } else {
+                        console.warn('세션 종료 응답 이상', data);
+                        alert('상담 종료 처리 중 문제가 발생했습니다.');
+                    }
+                })
+                .catch(err => {
+                    console.error('세션 종료 요청 실패', err);
+                    alert('상담 종료 요청에 실패했습니다.\n' + (err.message || err));
+                });
+        });
+    }
+
+    // =========================
+    // 자동 갱신 설정
+    // =========================
+    setInterval(fetchSessionStatus, 3000);
+    fetchSessionStatus();
+});
